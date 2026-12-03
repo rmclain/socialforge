@@ -17,3 +17,11 @@ repo.xml
 .forgedeck/issues-done.json
 .forgedeck/memory.json
 .vercel/
+
+# Private: recipes and LoRA lists stay on the ComfyUI machine (comfyui/server/README.md)
+loras.json
+comfyui/recipes/
+comfyui/server/*/recipes/
+comfyui/server/*/chains/
+comfyui/server/*/chains.json
+__pycache__/

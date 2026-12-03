@@ -95,6 +95,19 @@ struct ComfyClientTests {
         #expect(stub.log.all[0].request.value(forHTTPHeaderField: "Authorization") == "Bearer tok")
     }
 
+    @Test func loraFamiliesFromTheServerOrNilWithoutTheRoute() async throws {
+        let stub = HTTPStub.make { _, _ in (200, json(#"{"version":1,"families":{"a.safetensors":"klein9b","sub/b.safetensors":"ltx"}}"#)) }
+        let c = ComfyUIClient(baseURL: stub.base, token: nil, session: stub.session)
+        #expect(try await c.loraFamilies() == ["a.safetensors": "klein9b", "sub/b.safetensors": "ltx"])
+        #expect(stub.log.paths == ["/recipes/lora_families"])
+
+        let missing = HTTPStub.make { _, _ in (404, Data("Not Found".utf8)) }
+        #expect(try await ComfyUIClient(baseURL: missing.base, token: nil, session: missing.session).loraFamilies() == nil)
+
+        let broken = HTTPStub.make { _, _ in (500, Data("boom".utf8)) }
+        await #expect(throws: (any Error).self) { try await ComfyUIClient(baseURL: broken.base, token: nil, session: broken.session).loraFamilies() }
+    }
+
     @Test func submitSendsPromptAndClientID() async throws {
         let stub = HTTPStub.make { _, _ in (200, json(#"{"prompt_id":"abc","number":1,"node_errors":{}}"#)) }
         let c = ComfyUIClient(baseURL: stub.base, token: nil, session: stub.session)

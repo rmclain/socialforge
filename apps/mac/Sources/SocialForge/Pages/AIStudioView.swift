@@ -10,10 +10,10 @@ import SocialForgeKit
 final class AIStudioModel {
     /// What AI Studio makes: a background image, a video clip, or a music track.
     enum Mode: String, CaseIterable, Identifiable {
-        case image = "Image", video = "Video", music = "Music"
+        case image = "Image", video = "Video", music = "Music", recipes = "Recipes", chains = "Chains"
         var id: String { rawValue }
-        var output: ComfyOutputKind { switch self { case .image: .image; case .video: .video; case .music: .audio } }
-        var symbol: String { switch self { case .image: "photo"; case .video: "film"; case .music: "music.note" } }
+        var output: ComfyOutputKind { switch self { case .image, .recipes, .chains: .image; case .video: .video; case .music: .audio } }
+        var symbol: String { switch self { case .image: "photo"; case .video: "film"; case .music: "music.note"; case .recipes: "square.stack.3d.up"; case .chains: "link" } }
     }
 
     var mode: Mode = .image
@@ -23,9 +23,14 @@ final class AIStudioModel {
     var lyrics = "[Verse 1]\nMorning light on a wooden table\nSteam is rising, slow and gentle\n\n[Chorus]\nHold it close, the day is new\nWarm hands, a cup for you"
     var videoAspect = "9:16"
     var videoSeconds: Double = 4
-    var musicSeconds: Double = 30
-    /// The chosen workflow for each mode (nil = the first one that makes that kind).
+    /// A song's maximum length: the music recipes stop there, so it is generous (a short cap cuts a song off).
+    var musicSeconds: Double = 120
+    /// The recipe model chosen for each mode (nil = the first one the server can run).
+    var engineIDs: [Mode: String] = [:]
+    /// An imported workflow chosen instead of a recipe model, per mode.
     var workflowIDs: [Mode: UUID] = [:]
+    /// Image: the built-in checkpoint graph chosen instead of a recipe model.
+    var useCheckpointGraph = false
     var aspect = "2:3"
     var batch = 4
     var seed = Int.random(in: 1...99_999)
@@ -43,6 +48,9 @@ final class AIStudioModel {
     var progress: (done: Int, total: Int, step: Int, steps: Int)?
     var resultIDs: [UUID] = []
     var selectedResult: UUID?
+    /// The result open in the large preview (double-click, or ⌘Y).
+    var previewResult: UUID?
+    var confirmClearHistory = false
     var lastError: String?
     var lastJobID: UUID?
     /// Set by Creative Studio: offer "Use in Studio" prominently.
@@ -52,6 +60,10 @@ final class AIStudioModel {
     var pendingCommand = ""
     var verified: [AIProviderID: String] = [:]
     var workflowCheckReport: String?
+    /// AI Studio › Recipes: comfy-recipes graphs with explicit inputs.
+    let recipes = RecipeRunner()
+    /// AI Studio › Chains: recipes run in order, each using what an earlier step made.
+    let chains = ChainRunner()
 
     func resetForWorkspaceSwitch() {
         running?.cancel()
@@ -79,17 +91,120 @@ final class AIStudioModel {
     /// Video sizes in multiples of 32 that LTX, Wan, and Hunyuan accept; Studio scales them to 1080 wide on export.
     static let videoAspects: [(String, Int, Int)] = [("9:16", 704, 1216), ("1:1", 768, 768), ("4:5", 768, 960), ("16:9", 1216, 704)]
 
+    /// How the current mode makes its result on ComfyUI.
+    enum Route {
+        /// A recipe model: the recipe follows from what is attached.
+        case recipe(ComfyEngine, ComfyRecipe)
+        /// An imported workflow, or the built-in checkpoint graph.
+        case workflow
+        /// The engine cannot use what is attached (for example a transparent PNG from a reference image).
+        case unavailable(String)
+    }
+
+    /// The attached reference image (Image, Video) or source song (Music).
+    @MainActor
+    func attachment(model: AppModel) -> (image: MediaAsset?, audio: MediaAsset?) {
+        guard let a = referenceAssetID.flatMap({ model.asset($0) }) else { return (nil, nil) }
+        switch mode {
+        case .image, .video: return (a.kind == "image" ? a : nil, nil)
+        case .music: return (nil, a.kind == "audio" ? a : nil)
+        case .recipes, .chains: return (nil, nil)
+        }
+    }
+
+    @MainActor
+    func route(model: AppModel) -> Route {
+        if workflowIDs[mode] != nil || (mode == .image && useCheckpointGraph) { return .workflow }
+        let runner = recipes
+        runner.loadIfNeeded()
+        guard let engine = ComfyEngines.pick(engineIDs[mode], kind: mode.output, catalog: runner.catalog, abilities: runner.abilities) else {
+            return .workflow
+        }
+        let att = attachment(model: model)
+        guard let name = engine.recipeName(image: att.image != nil, audio: att.audio != nil) else {
+            return .unavailable(att.audio != nil ? "\(engine.title) cannot cover a song. Choose YuE2, or remove the source song."
+                                : "\(engine.title) cannot use a reference image. Choose another model, or remove the reference.")
+        }
+        guard let recipe = runner.catalog.recipe(name) else { return .unavailable("The \(name) recipe is missing. Reload recipes in Settings › ComfyUI.") }
+        return .recipe(engine, recipe)
+    }
+
+    /// The model chosen in the current mode's menu.
+    @MainActor
+    func chooseEngine(_ id: String) {
+        engineIDs[mode] = id
+        workflowIDs[mode] = nil
+        if mode == .image { useCheckpointGraph = false }
+        workflowCheckReport = nil
+    }
+
+    /// The prompt as the model gets it: the brand style and, for new pictures, the no-text line added.
+    /// An edit instruction ("make the mug blue") is sent as written.
+    @MainActor
+    func finalPrompt(model: AppModel, isEdit: Bool = false) -> String {
+        var p = currentPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard mode.output != .audio, !isEdit else { return p }
+        if useBrandStyle, let style = model.brandKit?.imageStyle, !style.isEmpty { p += ". Style: \(style)" }
+        if mode.output == .image && !(mode == .image && allowText) { p += ". No text, no letters, no logos, no watermark." }
+        return p
+    }
+
+    /// The recipe values the current tab's controls set, one entry per run of the batch.
+    @MainActor
+    func recipeSteps(_ recipe: ComfyRecipe, model: AppModel) -> [(label: String?, values: [String: String])] {
+        let isEdit = mode == .image && attachment(model: model).image != nil
+        let text = finalPrompt(model: model, isEdit: isEdit)
+        let (w, h) = size
+        let count = mode == .image ? batch : 1
+        return (0..<count).map { i in
+            (nil, ComfyEngines.values(for: recipe, text: text, lyrics: mode == .music ? lyrics : nil,
+                                      width: mode == .music ? nil : w, height: mode == .music ? nil : h,
+                                      seconds: mode == .video ? videoSeconds : mode == .music ? musicSeconds : nil, seed: seed + i))
+        }
+    }
+
+    /// Carries this tab's settings into AI Studio › Recipes, for LoRAs, steps, and every other input.
+    @MainActor
+    func openInRecipes(model: AppModel) {
+        guard case .recipe(_, let recipe) = route(model: model), var values = recipeSteps(recipe, model: model).first?.values else { return }
+        let att = attachment(model: model)
+        values["seed"] = nil
+        recipes.select(recipe.name)
+        recipes.values[recipe.name] = values
+        recipes.imageIDs = att.image.map { [$0.uuid] } ?? []
+        recipes.audioID = att.audio?.uuid
+        recipes.runs = mode == .image ? batch : 1
+        mode = .recipes
+    }
+
     /// The text sent as the prompt in the current mode (the style line for music).
     var currentPrompt: String {
-        get { switch mode { case .image: prompt; case .video: videoPrompt; case .music: musicStyle } }
-        set { switch mode { case .image: prompt = newValue; case .video: videoPrompt = newValue; case .music: musicStyle = newValue } }
+        get { switch mode { case .image, .recipes, .chains: prompt; case .video: videoPrompt; case .music: musicStyle } }
+        set { switch mode { case .image, .recipes, .chains: prompt = newValue; case .video: videoPrompt = newValue; case .music: musicStyle = newValue } }
     }
 
     @MainActor
     func generate(model: AppModel) {
+        if mode == .recipes { recipes.run(model: model, ai: self); return }
+        if mode == .chains {
+            if let c = recipes.chains.chain(chains.selectedID) ?? recipes.chains.all.first { chains.run(c, model: model, ai: self) }
+            return
+        }
         guard running == nil, let ws = model.workspaceID else { return }
-        // Video and music come from ComfyUI workflows; images from the chosen image provider.
+        // Video and music come from ComfyUI; images from the chosen image provider.
         let provider = mode == .image ? model.imageProviderID : .comfyui
+        if provider == .comfyui {
+            switch route(model: model) {
+            case .unavailable(let why):
+                lastError = why
+                return
+            case .recipe(let engine, let recipe):
+                runRecipe(engine: engine, recipe: recipe, model: model)
+                return
+            case .workflow:
+                break
+            }
+        }
         let outputKind = mode.output
         let mode = self.mode
         let lyricsText = lyrics, videoSeconds = videoSeconds, musicSeconds = musicSeconds
@@ -194,8 +309,43 @@ final class AIStudioModel {
         }
     }
 
+    /// Runs the chosen recipe model with this tab's controls: a batch of images, one clip, or one song.
+    @MainActor
+    private func runRecipe(engine: ComfyEngine, recipe: ComfyRecipe, model: AppModel) {
+        let att = attachment(model: model)
+        let steps = recipeSteps(recipe, model: model)
+        // Refuse a bad form (no lyrics, say) before anything is uploaded.
+        do {
+            _ = try recipe.build(values: steps[0].values, images: att.image.map { _ in ["probe"] } ?? [], audio: att.audio.map { _ in "probe" },
+                                 catalog: recipes.catalog.loraFamilies)
+        } catch {
+            lastError = error.localizedDescription
+            return
+        }
+        if let problem = recipes.abilities?.blocked[recipe.name] {
+            lastError = "\(engine.title) is not ready on this ComfyUI. \(problem)"
+            return
+        }
+        recipes.start(recipe, steps: steps, images: att.image.map { [$0] } ?? [], audio: att.audio, loras: [],
+                      jobPrompt: currentPrompt, extraProvenance: ["engine": engine.id], model: model, ai: self)
+        seed = Int.random(in: 1...99_999)
+    }
+
     @MainActor
     func cancel() { running?.cancel() }
+
+    /// Forgets this workspace's finished AI jobs. Their files stay in the library, and the batch on show stays.
+    /// Jobs still running (here, or on ComfyUI waiting to be collected) are kept.
+    @MainActor
+    func clearHistory(model: AppModel) {
+        guard let ws = model.workspaceID else { return }
+        if resultIDs.isEmpty, let job = lastJobID { resultIDs = model.aiJobOutputs(job) }
+        let jobs = (try? model.context.fetch(FetchDescriptor<AIJob>(predicate: #Predicate { $0.workspaceID == ws && $0.status != "running" }))) ?? []
+        for j in jobs { model.context.delete(j) }
+        if let id = lastJobID, jobs.contains(where: { $0.uuid == id }) { lastJobID = nil }
+        try? model.context.save()
+        model.log("Cleared \(jobs.count) AI job\(jobs.count == 1 ? "" : "s") from history", symbol: "clock.arrow.circlepath")
+    }
 
     /// Deletes one result: gone from the batch, the library, and the history, with its file in the Trash.
     @MainActor
@@ -245,6 +395,23 @@ final class AIStudioModel {
         guard let client = model.comfyClient else {
             workflowCheckReport = "ComfyUI is not configured."
             return
+        }
+        switch route(model: model) {
+        case .unavailable(let why):
+            workflowCheckReport = why
+            return
+        case .recipe(let engine, let recipe):
+            await recipes.checkAll(model: model, force: true)
+            if recipes.abilities == nil {
+                workflowCheckReport = "ComfyUI did not answer the check."
+            } else if let problem = recipes.abilities?.blocked[recipe.name] {
+                workflowCheckReport = "\(engine.title) (\(recipe.name)) is not ready: \(problem)"
+            } else {
+                workflowCheckReport = "\(engine.title) (\(recipe.name)) is ready on ComfyUI: every node and model is installed."
+            }
+            return
+        case .workflow:
+            break
         }
         do {
             let wf = try comfyWorkflow(model: model, mode: mode)
@@ -316,6 +483,7 @@ struct AIStudioView: View {
     @Query(sort: \AIJob.createdAt, order: .reverse) private var allJobs: [AIJob]
     @Query(sort: \ComfyWorkflowRecord.createdAt) private var workflows: [ComfyWorkflowRecord]
     @State private var confirmDelete: MediaAsset?
+    @State private var pickingAttachment = false
 
     private var ai: AIStudioModel { model.aiStudio }
 
@@ -323,24 +491,20 @@ struct AIStudioView: View {
         @Bindable var ai = model.aiStudio
         ScrollView {
             VStack(alignment: .leading, spacing: Space.xl) {
+                if ai.mode == .recipes {
+                    RecipeComposer()
+                } else if ai.mode == .chains {
+                    ChainComposer()
+                } else {
                 VStack(alignment: .leading, spacing: Space.md) {
                     HStack {
                         PillPicker(options: AIStudioModel.Mode.allCases, selection: $ai.mode) { $0.rawValue }
                             .fixedSize()
                         Spacer()
-                        if let refID = ai.referenceAssetID, let ref = model.asset(refID) {
-                            HStack(spacing: Space.xs) {
-                                Thumbnail(path: ref.storedPath, maxPixel: 48)
-                                    .frame(width: 24, height: 24).clipShape(RoundedRectangle(cornerRadius: 4))
-                                Text("Ref: \(ref.filename)").font(DS.small).foregroundStyle(DS.text2).lineLimit(1)
-                                Button { ai.referenceAssetID = nil } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(DS.text3) }
-                                    .buttonStyle(.plain)
-                            }
-                            .padding(.horizontal, Space.sm).padding(.vertical, 4)
-                            .background(DS.fill, in: Capsule())
-                        }
                     }
-                    TextField(ai.mode == .image ? (ai.allowText ? "Describe the image. Put words to draw in quotes, like a mug printed with \"GOOD MORNING\"."
+                    TextField(ai.mode == .image && ai.attachment(model: model).image != nil && model.imageProviderID == .comfyui
+                              ? "Describe the change to the reference, like: make the mug matte black, keep everything else."
+                              : ai.mode == .image ? (ai.allowText ? "Describe the image. Put words to draw in quotes, like a mug printed with \"GOOD MORNING\"."
                                                    : "Describe the background. Leave room for your headline; text is added later as real type.")
                               : ai.mode == .video ? "Describe the shot: subject, camera move, light. Text and logo go on top in Creative Studio."
                               : "Style: language, voice, genre, instruments, mood, tempo",
@@ -352,7 +516,7 @@ struct AIStudioView: View {
                             TextEditor(text: $ai.lyrics).font(DS.mono).frame(minHeight: 96, maxHeight: 180)
                                 .scrollContentBackground(.hidden).padding(Space.sm)
                                 .background(DS.fill, in: RoundedRectangle(cornerRadius: DS.radiusControl, style: .continuous))
-                            Text("Mark sections with [Verse 1], [Chorus], [Bridge]. Leave it empty for an instrumental if your workflow allows it.")
+                            Text("Mark sections with [Verse 1], [Chorus], [Bridge]. The recipe models need lyrics; nothing writes or transcribes them for you.")
                                 .font(DS.small).foregroundStyle(DS.text3)
                         }
                     }
@@ -366,28 +530,14 @@ struct AIStudioView: View {
                                 .help("Video and music come from ComfyUI workflows")
                         }
                         if ai.mode != .image || model.imageProviderID == .comfyui {
-                            let mine = workflows.filter { ComfyWorkflowIO.kind(of: $0) == ai.mode.output }
-                            let chosen = ai.workflowIDs[ai.mode].flatMap { id in mine.first { $0.uuid == id } }
-                            chipMenu("Workflow", chosen?.name ?? (ai.mode == .image ? "Text to image" : mine.first?.name ?? "None yet")) {
-                                if ai.mode == .image { Button("Text to image (built in)") { ai.workflowIDs[.image] = nil } }
-                                ForEach(mine) { w in
-                                    Button(w.name) {
-                                        ai.workflowIDs[ai.mode] = w.uuid
-                                        // A text workflow is chosen to draw words: allow them.
-                                        if ai.mode == .image { ai.allowText = (try? ComfyWorkflow.parse(name: w.name, json: w.json))?.drawsText ?? false }
-                                    }
-                                }
-                                Divider()
-                                Button("Add Starter Workflows") { ComfyWorkflowIO.addStarters(model: model) }
-                                Button("Import Workflow (API format)…") { ComfyWorkflowIO.importWorkflow(model: model) }
-                                Button("Get Starters for ComfyUI…") { NSWorkspace.shared.open(ComfyWorkflowIO.startersPage) }
-                            }
-                            if ai.mode == .image && ai.workflowID == nil {
-                                chipMenu("Model", ai.checkpoint ?? (ai.checkpoints.isEmpty ? "—" : ai.checkpoints[0])) {
+                            modelMenu
+                            if ai.mode == .image && ai.useCheckpointGraph && ai.workflowID == nil {
+                                chipMenu("Checkpoint", ai.checkpoint ?? (ai.checkpoints.isEmpty ? "—" : ai.checkpoints[0])) {
                                     ForEach(ai.checkpoints, id: \.self) { c in Button(c) { ai.checkpoint = c } }
                                     Button("Reload from ComfyUI") { Task { await ai.loadCheckpoints(model: model) } }
                                 }
                             }
+                            attachmentMenu
                         }
                         switch ai.mode {
                         case .image:
@@ -406,9 +556,12 @@ struct AIStudioView: View {
                                 ForEach([2.0, 4, 6, 8, 10], id: \.self) { n in Button("\(Int(n)) seconds") { ai.videoSeconds = n } }
                             }
                         case .music:
-                            chipMenu("Length", PostValidator.duration(ai.musicSeconds)) {
-                                ForEach([15.0, 30, 60, 90, 120], id: \.self) { n in Button(PostValidator.duration(n)) { ai.musicSeconds = n } }
+                            chipMenu("Up to", PostValidator.duration(ai.musicSeconds)) {
+                                ForEach([30.0, 60, 120, 180, 240], id: \.self) { n in Button(PostValidator.duration(n)) { ai.musicSeconds = n } }
                             }
+                            .help("The longest the song may run. A short limit can cut a song off mid-verse.")
+                        case .recipes, .chains:
+                            EmptyView()
                         }
                         if ai.mode != .music, let kit = model.brandKit {
                             Button { ai.useBrandStyle.toggle() } label: { chipLabel("Style", ai.useBrandStyle ? kit.name : "None") }.buttonStyle(.plain)
@@ -417,9 +570,16 @@ struct AIStudioView: View {
                     }
                     HStack(spacing: Space.sm) {
                         if ai.mode != .image || model.imageProviderID == .comfyui {
-                            Button("Check Workflow") { Task { await ai.checkCurrentWorkflow(model: model) } }
+                            let isRecipe = { if case .recipe = ai.route(model: model) { true } else { false } }()
+                            Button(isRecipe ? "Check Model" : "Check Workflow") { Task { await ai.checkCurrentWorkflow(model: model) } }
                                 .buttonStyle(SecondaryButtonStyle())
                                 .disabled(!model.comfyState.isConnected)
+                                .help("Checks that ComfyUI has every node and model file this needs")
+                            if isRecipe {
+                                Button("Open in Recipes") { ai.openInRecipes(model: model) }
+                                    .buttonStyle(SecondaryButtonStyle())
+                                    .help("Carry these settings to AI Studio › Recipes, for LoRAs, steps, and every other input")
+                            }
                         }
                         Spacer()
                         if ai.running != nil {
@@ -432,6 +592,7 @@ struct AIStudioView: View {
                             .keyboardShortcut(.return, modifiers: .command)
                             .help(model.isConfigured(provider) ? "Generate (Command-Return)" : "Set up \(provider.displayName) first")
                     }
+                    if ai.mode != .image || model.imageProviderID == .comfyui { routeHint }
                     if let report = ai.workflowCheckReport {
                         Text(report).font(DS.small).foregroundStyle(report.contains("ready") ? DS.green : DS.amber)
                     }
@@ -443,6 +604,7 @@ struct AIStudioView: View {
                     if let e = ai.lastError { Text(e).font(DS.small).foregroundStyle(DS.red) }
                 }
                 .card(padding: Space.xl)
+                }
 
                 results
 
@@ -451,8 +613,28 @@ struct AIStudioView: View {
             .padding(Space.xxl)
         }
         .task {
+            ai.recipes.loadIfNeeded()
             if model.comfyState == .unknown { await model.checkComfy() }
-            if model.comfyState.isConnected && ai.checkpoints.isEmpty { await ai.loadCheckpoints(model: model) }
+        }
+        // Each time the server comes up: what it can run (one /object_info fetch), and its checkpoints.
+        .task(id: model.comfyState.isConnected) {
+            guard model.comfyState.isConnected else { return }
+            await ai.recipes.checkAll(model: model)
+            if ai.checkpoints.isEmpty { await ai.loadCheckpoints(model: model) }
+        }
+        .sheet(isPresented: $pickingAttachment) {
+            RecipeMediaPicker(kind: ai.mode == .music ? "audio" : "image", multiple: false) { picked in
+                if let first = picked.first { ai.referenceAssetID = first; ai.workflowCheckReport = nil }
+            }
+        }
+        .sheet(item: Binding(get: { ai.previewResult.map(PreviewTarget.init) }, set: { ai.previewResult = $0?.id })) { target in
+            ResultPreview(ids: currentResultIDs, current: target.id, onUseInStudio: useInStudio)
+        }
+        .alert("Clear AI History?", isPresented: $ai.confirmClearHistory) {
+            Button("Cancel", role: .cancel) {}
+            Button("Clear History", role: .destructive) { ai.clearHistory(model: model) }
+        } message: {
+            Text("Removes every finished AI job from this workspace's history. Generated images, clips, and tracks stay in the Media Library. Jobs still running are kept.")
         }
         .alert("Delete Generated Result?", isPresented: Binding(get: { confirmDelete != nil }, set: { if !$0 { confirmDelete = nil } })) {
             Button("Cancel", role: .cancel) { confirmDelete = nil }
@@ -470,6 +652,12 @@ struct AIStudioView: View {
         }
     }
 
+    /// The batch on show, in order.
+    private var currentResultIDs: [UUID] {
+        let ids = ai.resultIDs.isEmpty ? (allJobs.first { $0.uuid == ai.lastJobID }?.outputAssetIDs ?? []) : ai.resultIDs
+        return ids.filter { model.asset($0) != nil }
+    }
+
     @ViewBuilder
     private var results: some View {
         let job = allJobs.first { $0.uuid == ai.lastJobID }
@@ -480,12 +668,15 @@ struct AIStudioView: View {
                 HStack(spacing: Space.sm) {
                     Text("Batch").font(.system(size: 15, weight: .semibold))
                     if let p = ai.progress {
-                        Text("\(job?.provider ?? "") · \(p.done) of \(p.total) complete").foregroundStyle(DS.text2)
+                        Text("\(job?.workflowName.isEmpty == false && ai.mode == .recipes ? job!.workflowName : job?.provider ?? "") · \(p.done) of \(p.total) complete").foregroundStyle(DS.text2)
                     } else {
                         Text("\(job?.provider ?? "") · \(assets.count) \(ComfyOutputKind(rawValue: job?.kind ?? "image")?.noun ?? "image")\(assets.count == 1 ? "" : "s")").foregroundStyle(DS.text2)
                     }
                     Spacer()
                     if let sel = ai.selectedResult, let a = model.asset(sel) {
+                        Button { ai.previewResult = sel } label: { Label("Preview", systemImage: "arrow.up.left.and.arrow.down.right") }
+                            .buttonStyle(SecondaryButtonStyle())
+                            .help("Open large (double-click a result, or ⌘Y)")
                         Button(role: .destructive) { delete(a) } label: { Label("Delete", systemImage: "trash") }
                             .buttonStyle(SecondaryButtonStyle())
                             .help("Delete this \(ComfyOutputKind(rawValue: a.kind)?.noun ?? "result") and move its file to the Trash (⌘⌫)")
@@ -509,10 +700,25 @@ struct AIStudioView: View {
                             .aspectRatio(a.kind == "audio" ? 2 : CGFloat(max(1, a.width)) / CGFloat(max(1, a.height)), contentMode: .fit)
                                 .clipShape(RoundedRectangle(cornerRadius: DS.radiusCard, style: .continuous))
                                 .overlay(RoundedRectangle(cornerRadius: DS.radiusCard, style: .continuous).strokeBorder(ai.selectedResult == a.uuid ? DS.accentFill : .clear, lineWidth: 2))
+                                // Double-click opens it large; a single click selects (and plays a clip in place).
+                                .onTapGesture(count: 2) { ai.selectedResult = a.uuid; ai.previewResult = a.uuid }
                                 .onTapGesture { ai.selectedResult = a.uuid }
                                 .overlay(alignment: .topTrailing) { ResultDeleteButton { delete(a) } }
+                                .overlay(alignment: .topLeading) { ResultExpandButton { ai.selectedResult = a.uuid; ai.previewResult = a.uuid } }
+                                .draggable(a.storedURL) { Thumbnail(path: a.storedPath, maxPixel: 200).frame(width: 96, height: 96) }
                                 .contextMenu {
+                                    Button("Preview") { ai.selectedResult = a.uuid; ai.previewResult = a.uuid }
                                     Button("Use in Creative Studio") { useInStudio(a) }
+                                    if RecipeRunner.provenance(of: a)?["recipe"] != nil {
+                                        Button("Use These Settings") { ai.recipes.restore(from: a); ai.mode = .recipes }
+                                    }
+                                    if a.kind == "image", ai.recipes.catalog.recipe("remove-background") != nil || !ai.recipes.loaded {
+                                        Button("Remove Background") { ai.recipes.removeBackground(a, model: model, ai: ai) }
+                                            .disabled(ai.running != nil || !model.comfyState.isConnected)
+                                    }
+                                    if a.kind != "video" {
+                                        Button("Use as Recipe Input") { ai.recipes.useAsInput(a); ai.mode = .recipes }
+                                    }
                                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([a.storedURL]) }
                                     Divider()
                                     Button("Delete", role: .destructive) { delete(a) }
@@ -527,7 +733,7 @@ struct AIStudioView: View {
                             ThinProgress(segments: [(p.steps > 0 ? Double(p.step) / Double(p.steps) : 0.05, DS.accentFill)])
                         }
                         .padding(Space.md)
-                        .aspectRatio(ai.mode == .music ? 2 : CGFloat(ai.size.0) / CGFloat(ai.size.1), contentMode: .fit)
+                        .aspectRatio(placeholderAspect(job), contentMode: .fit)
                         .background(DS.fillStrong, in: RoundedRectangle(cornerRadius: DS.radiusCard, style: .continuous))
                     }
                 }
@@ -538,7 +744,15 @@ struct AIStudioView: View {
     private var history: some View {
         let jobs = allJobs.filter { $0.workspaceID == model.workspaceID }.prefix(12)
         return VStack(alignment: .leading, spacing: Space.md) {
-            Text("History").font(.system(size: 15, weight: .semibold))
+            HStack {
+                Text("History").font(.system(size: 15, weight: .semibold))
+                Spacer()
+                if !jobs.isEmpty {
+                    Button("Clear History…") { ai.confirmClearHistory = true }
+                        .buttonStyle(LinkButtonStyle())
+                        .help("Removes the list of past AI jobs. Images, clips, and tracks stay in the Media Library.")
+                }
+            }
             if jobs.isEmpty { Text("Generated backgrounds, clips, music, and AI copy show up here, with token counts.").foregroundStyle(DS.text2) }
             ForEach(Array(jobs)) { j in
                 HStack(spacing: Space.md) {
@@ -558,6 +772,20 @@ struct AIStudioView: View {
                 Divider().overlay(DS.stroke)
             }
         }
+    }
+
+    /// The running tile's shape: a track is wide; a recipe uses its size inputs; otherwise the chosen aspect.
+    private func placeholderAspect(_ job: AIJob?) -> CGFloat {
+        if ai.mode == .recipes {
+            let r = ai.recipes
+            if job?.kind == "audio" { return 2 }
+            if let recipe = r.recipe, let wi = recipe.input("width"), let hi = recipe.input("height"),
+               let w = Double(r.value(wi)), let h = Double(r.value(hi)), w > 0, h > 0 {
+                return CGFloat(w / h)
+            }
+            return job?.kind == "video" ? 16.0 / 9.0 : 1
+        }
+        return ai.mode == .music ? 2 : CGFloat(ai.size.0) / CGFloat(ai.size.1)
     }
 
     /// Prompts before deleting a generated result (warns if used in posts or designs).
@@ -583,6 +811,111 @@ struct AIStudioView: View {
         }
         ai.sendToStudio = false
         model.page = .studio
+    }
+
+    // MARK: Model, reference, and route
+
+    /// Recipe models first (each marked when this server cannot run it), then imported workflows.
+    private var modelMenu: some View {
+        let runner = ai.recipes
+        let engines = ComfyEngines.engines(for: ai.mode.output, in: runner.catalog)
+        let mine = workflows.filter { ComfyWorkflowIO.kind(of: $0) == ai.mode.output }
+        let chosenWorkflow = ai.workflowIDs[ai.mode].flatMap { id in mine.first { $0.uuid == id } }
+        let att = ai.attachment(model: model)
+        let current: String = {
+            if let w = chosenWorkflow { return w.name }
+            if ai.mode == .image && ai.useCheckpointGraph { return "Checkpoint (built in)" }
+            switch ai.route(model: model) {
+            case .recipe(let e, _): return e.title
+            case .unavailable: return ComfyEngines.pick(ai.engineIDs[ai.mode], kind: ai.mode.output, catalog: runner.catalog, abilities: runner.abilities)?.title ?? "—"
+            case .workflow: return ai.mode == .image ? "Text to image" : mine.first?.name ?? "None yet"
+            }
+        }()
+        let usingEngine = chosenWorkflow == nil && !(ai.mode == .image && ai.useCheckpointGraph)
+        let pickedEngine = usingEngine ? ComfyEngines.pick(ai.engineIDs[ai.mode], kind: ai.mode.output, catalog: runner.catalog, abilities: runner.abilities) : nil
+        return chipMenu("Model", current) {
+            if !engines.isEmpty {
+                Section("Recipes") {
+                    ForEach(engines) { e in
+                        let problem = runner.abilities?.problem(e, image: att.image != nil, audio: att.audio != nil)
+                        Button { ai.chooseEngine(e.id) } label: {
+                            Label("\(e.title) — \(e.detail)" + (problem == nil ? "" : " (not ready)"),
+                                  systemImage: e.id == pickedEngine?.id ? "checkmark" : problem == nil ? "circle" : "exclamationmark.triangle")
+                        }
+                        .help(problem ?? e.detail)
+                    }
+                }
+            }
+            Section("Your workflows") {
+                if ai.mode == .image {
+                    Button { ai.workflowIDs[.image] = nil; ai.useCheckpointGraph = true } label: {
+                        Label("Text to image with a checkpoint (built in)", systemImage: ai.useCheckpointGraph && chosenWorkflow == nil ? "checkmark" : "circle")
+                    }
+                }
+                ForEach(mine) { w in
+                    Button {
+                        ai.workflowIDs[ai.mode] = w.uuid
+                        // A text workflow is chosen to draw words: allow them.
+                        if ai.mode == .image { ai.allowText = (try? ComfyWorkflow.parse(name: w.name, json: w.json))?.drawsText ?? false }
+                    } label: { Label(w.name, systemImage: chosenWorkflow?.uuid == w.uuid ? "checkmark" : "circle") }
+                }
+                Button("Add Starter Workflows") { ComfyWorkflowIO.addStarters(model: model) }
+                Button("Import Workflow (API format)…") { ComfyWorkflowIO.importWorkflow(model: model) }
+            }
+            Divider()
+            Button("Check Server Again") { Task { await runner.checkAll(model: model, force: true) } }
+                .disabled(!model.comfyState.isConnected)
+            Button("Reload Recipes") { runner.reload(); Task { await runner.checkAll(model: model, force: true) } }
+        }
+        .help("Recipes are tested ComfyUI graphs from comfy-recipes; the model and what you attach pick the recipe")
+    }
+
+    /// The reference image (Image, Video) or source song (Music) the recipe works from.
+    @ViewBuilder
+    private var attachmentMenu: some View {
+        let isMusic = ai.mode == .music
+        let att = ai.attachment(model: model)
+        let a = att.image ?? att.audio
+        Menu {
+            Button(isMusic ? "Choose Source Song…" : "Choose Reference Image…") { pickingAttachment = true }
+            if a != nil { Button(isMusic ? "Remove Source Song" : "Remove Reference") { ai.referenceAssetID = nil } }
+        } label: {
+            HStack(spacing: Space.xs) {
+                Text(isMusic ? "Source song" : "Reference").foregroundStyle(DS.text2)
+                if let a, a.kind == "image" {
+                    Thumbnail(path: a.storedPath, maxPixel: 48).frame(width: 20, height: 20).clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+                Text(a.map { $0.title.isEmpty ? $0.filename : $0.title } ?? "None").foregroundStyle(DS.text).lineLimit(1).frame(maxWidth: 160)
+            }
+            .font(DS.body)
+            .padding(.horizontal, Space.md).frame(height: 32)
+            .background(DS.fill, in: RoundedRectangle(cornerRadius: DS.radiusControl, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: DS.radiusControl, style: .continuous).strokeBorder(DS.stroke))
+        }
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+        .help(isMusic ? "A song to cover: YuE2 keeps its melody in your style. Lyrics are still yours."
+              : ai.mode == .video ? "An image to animate as the first frame" : "An image to edit by instruction, or to reimagine")
+    }
+
+    /// Which recipe will run and what the testing found, or why it cannot run here.
+    @ViewBuilder
+    private var routeHint: some View {
+        switch ai.route(model: model) {
+        case .recipe(let engine, let recipe):
+            let problem = ai.recipes.abilities?.blocked[recipe.name]
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Runs the \(recipe.name) recipe: \(recipe.summary)" + (RecipeRunner.tip(for: recipe).map { " " + $0 } ?? ""))
+                    .font(DS.small).foregroundStyle(DS.text2)
+                if let problem {
+                    Label("\(engine.title) is not ready on this ComfyUI. \(problem)", systemImage: "exclamationmark.triangle")
+                        .font(DS.small).foregroundStyle(DS.amber).textSelection(.enabled)
+                }
+            }
+        case .unavailable(let why):
+            Label(why, systemImage: "exclamationmark.triangle").font(DS.small).foregroundStyle(DS.amber)
+        case .workflow:
+            EmptyView()
+        }
     }
 
     private func chipMenu<C: View>(_ key: String, _ value: String, @ViewBuilder _ content: () -> C) -> some View {
@@ -629,11 +962,7 @@ enum ComfyWorkflowIO {
             let rec = ComfyWorkflowRecord(name: name, json: data)
             model.context.insert(rec)
             added += 1
-            switch wf.outputKind {
-            case .image: break
-            case .video: if model.aiStudio.workflowIDs[.video] == nil, name.contains("Vertical") { model.aiStudio.workflowIDs[.video] = rec.uuid }
-            case .audio: if model.aiStudio.workflowIDs[.music] == nil { model.aiStudio.workflowIDs[.music] = rec.uuid }
-            }
+            _ = wf
         }
         try? model.context.save()
         // Adding again is harmless, so it says nothing; only a build without starters is worth a message.
@@ -720,12 +1049,31 @@ struct AIProvidersInspector: View {
             }
             VStack(spacing: 0) {
                 KeyValueRow("Device", model.comfyState.isConnected ? model.comfyState.detail.components(separatedBy: " · ").last ?? "" : "—")
-                KeyValueRow("Workflow", workflows.first { $0.uuid == ai.workflowID }?.name ?? "Text to image (built in)")
-                KeyValueRow("Models", ai.checkpoints.isEmpty ? "—" : "\(ai.checkpoints.count) checkpoints")
+                if let ab = ai.recipes.abilities {
+                    let cat = ai.recipes.catalog
+                    KeyValueRow("Recipes", "\(ab.readyCount) of \(ab.checked.count) ready")
+                    KeyValueRow("Image", ab.summary(.image, catalog: cat))
+                    KeyValueRow("Video", ab.summary(.video, catalog: cat))
+                    KeyValueRow("Music", ab.summary(.audio, catalog: cat))
+                    let tools = ab.tools(catalog: cat)
+                    KeyValueRow("Tools", tools.isEmpty ? "—" : tools.joined(separator: ", "))
+                    let loraCount = ab.lorasByFamily.filter { $0.key != "unknown" }.values.map(\.count).reduce(0, +)
+                    KeyValueRow("LoRAs", loraCount == 0 ? "—" : "\(loraCount) for recipes" + (ab.lorasByFamily["unknown"].map { ", \($0.count) unsorted" } ?? ""))
+                } else {
+                    KeyValueRow("Recipes", ai.recipes.checkingAbilities ? "Checking…" : model.comfyState.isConnected ? "Not checked" : "—")
+                }
+                KeyValueRow("Checkpoints", ai.checkpoints.isEmpty ? "—" : "\(ai.checkpoints.count)")
                 KeyValueRow("Queue", ai.progress.map { "\($0.done) of \($0.total) running" } ?? "Idle")
             }
             HStack {
-                Button("Test") { Task { await model.checkComfy(); await ai.loadCheckpoints(model: model) } }.buttonStyle(SecondaryButtonStyle())
+                Button("Test") {
+                    Task {
+                        await model.checkComfy()
+                        await ai.loadCheckpoints(model: model)
+                        if model.comfyState.isConnected { await ai.recipes.checkAll(model: model, force: true) }
+                    }
+                }.buttonStyle(SecondaryButtonStyle())
+                .help("Checks the connection, then which recipes this ComfyUI can run")
                 Button("Import Workflow…") { ComfyWorkflowIO.importWorkflow(model: model) }.buttonStyle(SecondaryButtonStyle())
             }
         }
@@ -860,6 +1208,26 @@ struct GenerateSection: View {
 }
 
 /// A small trash button in the corner of a result, shown while the pointer is over it.
+/// Opens a result large; shows on hover, like the delete button.
+private struct ResultExpandButton: View {
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 12, weight: .semibold))
+                .frame(width: 28, height: 28)
+                .background(.regularMaterial, in: Circle())
+        }
+        .buttonStyle(.plain)
+        .padding(Space.sm)
+        .opacity(hovering ? 1 : 0.001)
+        .onHover { hovering = $0 }
+        .help("Preview large (double-click)")
+        .accessibilityLabel("Preview")
+    }
+}
+
 private struct ResultDeleteButton: View {
     let action: () -> Void
     @State private var hovering = false

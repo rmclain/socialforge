@@ -59,6 +59,8 @@ final class AppModel {
     var campaignSelection: UUID?
     var automationSelection: UUID?
     var showNewWorkspace = false
+    /// Help › ComfyUI Recipe Book.
+    var showRecipeBookGuide = false
     /// First launch: the Welcome sheet that sets up the first brand, then opens Connections.
     var showWelcome = false
     /// The collection the Media Library shows; nil for all media. Other pages set it to point there.

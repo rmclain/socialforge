@@ -336,6 +336,93 @@ enum SelfTest {
                     try? FileManager.default.removeItem(at: inbox.root)
                 }
 
+                // AI Studio › Recipes: none ship; a folder (SF_RECIPES) loads them, and a library image becomes an edit recipe's input.
+                do {
+                    let runner = fresh.aiStudio.recipes
+                    runner.reload()
+                    let privateRecipes = !(ProcessInfo.processInfo.environment["APP_RECIPES"] ?? "").isEmpty
+                    if !privateRecipes {
+                        check("the app ships no ComfyUI recipes or LoRA catalog", runner.catalog.recipes.isEmpty && runner.catalog.loraFamilies.isEmpty,
+                              "\(runner.catalog.recipes.count) recipes")
+                        check("with no recipe source, AI Studio says so", runner.sourceSummary == "No recipe source yet", runner.sourceSummary)
+                    } else {
+                    check("the recipe folder has recipes for every kind (generate, edit, layers, upscale, video, music)",
+                          Set(runner.catalog.recipes.map(\.category)).isSuperset(of: [.generate, .edit, .extract, .upscale, .video, .music]) && runner.catalog.problems.isEmpty,
+                          "\(runner.catalog.recipes.count) recipes \(runner.catalog.problems)")
+                    let starter = RecipeChain.starter(catalog: runner.catalog)
+                    var chain = starter
+                    chain.prompt = "a lighthouse at dusk"
+                    check("the starter chain (image → video → last frame → video → join) is ready to run with these recipes",
+                          chain.issues(catalog: runner.catalog).isEmpty, "\(chain.issues(catalog: runner.catalog))")
+                    if let a = added.first(where: { $0.kind == "image" }) {
+                        runner.select("generate-klein")
+                        runner.useAsInput(a)
+                        check("Use as Recipe Input switches to an image recipe with that image", runner.recipe?.takesImage == true && runner.imageIDs == [a.uuid],
+                              runner.selectedName)
+                        runner.select("generate-klein")
+                        check("a recipe that takes no image drops the chosen one", runner.imageIDs.isEmpty)
+                        // Use These Settings: a result's recipe, inputs, seed, and LoRAs come back into the form.
+                        let saved = a.provenanceJSON
+                        a.provenanceJSON = (try? JSONEncoder().encode(["recipe": "video-ltx", "recipe_version": "1",
+                            "inputs": #"{"prompt":"slow pan over a harbor","seconds":7,"seed":4242}"#, "loras": "motion.safetensors:0.65"])) ?? Data()
+                        let restored = runner.restore(from: a)
+                        check("Use These Settings restores a recipe result's recipe, inputs, seed, and LoRAs",
+                              restored && runner.selectedName == "video-ltx" && runner.values["video-ltx"]?["prompt"] == "slow pan over a harbor"
+                                && runner.values["video-ltx"]?["seconds"] == "7" && runner.values["video-ltx"]?["seed"] == "4242"
+                                && runner.loras == [.init(name: "motion.safetensors", strength: 0.65)],
+                              "\(runner.selectedName) \(runner.values["video-ltx"] ?? [:]) \(runner.loras)")
+                        a.provenanceJSON = saved
+                        check("an asset no recipe made restores nothing", !runner.restore(from: a))
+                        runner.loras = []
+                        runner.select("generate-klein")
+                    }
+                    if let rb = runner.catalog.recipe("remove-background") {
+                        check("remove-background is a Cut Out recipe that takes one image and makes a transparent image",
+                              rb.category == .remove && rb.takesImage && !rb.takesExtraImages && rb.outputKind == .image, "\(rb.category)")
+                    } else { check("the recipe folder has the remove-background recipe", false) }
+                    }
+                    // A link for the source song: bare YouTube links are accepted, other text is not.
+                    runner.sourceLink = "youtu.be/dQw4w9WgXcQ"
+                    check("a pasted YouTube link is read as a source song link", runner.sourceLinkURL?.host == "youtu.be")
+                    runner.sourceLink = "a song I like"
+                    check("text that is not a link is not offered for download", runner.sourceLinkURL == nil)
+                    runner.sourceLink = ""
+
+                }
+
+                // AI Studio › Chains › Create Post: the chain's file becomes a Composer post that waits for review.
+                if let a = added.first(where: { $0.kind == "image" }) {
+                    let chain = RecipeChain(name: "Self-test chain", prompt: "a lighthouse")
+                    let review = await ChainRunner.createPost(.init(platforms: ["pinterest", "instagram"], title: "{{prompt}} at dusk", text: "New print"),
+                                                              asset: a, chain: chain, model: fresh)
+                    check("a chain's Create Post step makes one post per platform in Needs Review, with the file and filled-in copy",
+                          review.count == 2 && review.allSatisfy { $0.status == .needsReview && $0.assetID == a.uuid && $0.title == "a lighthouse at dusk" && $0.contentItemID != nil }
+                            && Set(review.map(\.platform)) == ["pinterest", "instagram"],
+                          review.map { "\($0.platform) \($0.status) \($0.title)" }.joined(separator: ", "))
+                    let draft = await ChainRunner.createPost(.init(platforms: ["x"], title: "x", status: .draft), asset: a, chain: chain, model: fresh)
+                    check("Create Post can leave the post as a Draft, and never approves it", draft.count == 1 && draft[0].status == .draft)
+                    for p in review + draft { fresh.context.delete(p) }
+                    try? fresh.context.save()
+                }
+
+                // Clear AI History: finished jobs go, running ones stay, and no media is deleted.
+                if let ws = fresh.workspaceID {
+                    let done = AIJob(workspaceID: ws, provider: "ComfyUI", kind: "image", prompt: "old")
+                    done.status = "done"
+                    done.outputAssetIDs = added.prefix(1).map(\.uuid)
+                    let live = AIJob(workspaceID: ws, provider: "ComfyUI", kind: "video", prompt: "still going")
+                    fresh.context.insert(done); fresh.context.insert(live)
+                    try? fresh.context.save()
+                    let mediaBefore = (try? fresh.context.fetchCount(FetchDescriptor<MediaAsset>())) ?? -1
+                    fresh.aiStudio.clearHistory(model: fresh)
+                    let left = (try? fresh.context.fetch(FetchDescriptor<AIJob>(predicate: #Predicate { $0.workspaceID == ws }))) ?? []
+                    check("Clear AI History removes finished jobs, keeps running ones, and deletes no media",
+                          left.map(\.uuid) == [live.uuid] && ((try? fresh.context.fetchCount(FetchDescriptor<MediaAsset>())) ?? -2) == mediaBefore,
+                          "\(left.map(\.prompt))")
+                    fresh.context.delete(live)
+                    try? fresh.context.save()
+                }
+
                 // Deleting a generated result from AI Studio removes it from the batch, the library, and the job.
                 if let a = added.first {
                     let job = AIJob(workspaceID: fresh.workspaceID ?? UUID(), provider: "ComfyUI", kind: "image", prompt: "test")

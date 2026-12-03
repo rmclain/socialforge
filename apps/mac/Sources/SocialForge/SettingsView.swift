@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import SocialForgeKit
 
@@ -418,6 +419,7 @@ struct ComfyUISettings: View {
             }
         }
         .onAppear { hasToken = Keychain.read("comfy.token")?.isEmpty == false }
+        RecipeSettings()
     }
 
     private func saveToken() {
@@ -435,6 +437,39 @@ struct ComfyUISettings: View {
             await model.checkComfy()
             await model.aiStudio.loadCheckpoints(model: model)
         }
+    }
+}
+
+/// Where AI Studio › Recipes reads its recipes, chains, and LoRA families.
+struct RecipeSettings: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let runner = model.aiStudio.recipes
+        let folder = RecipeRunner.folderPath
+        SettingsGroup(title: "Recipes", footer: "Recipes are ComfyUI graphs with named inputs. SocialForge comes without any: load them from a URL (your ComfyUI machine's /recipes/index once it runs the SocialForge recipes extension, or any host that serves a recipe index), or from a folder of recipe files. Edit them on the server and SocialForge picks the changes up; a copy is kept for when the server is off. Which model each LoRA suits comes from the server's /recipes/lora_families, or a loras.json beside the recipes.") {
+            RecipeSourceBar()
+            if !folder.isEmpty {
+                HStack {
+                    Label((folder as NSString).abbreviatingWithTildeInPath, systemImage: "folder").font(DS.body).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: folder)]) }.buttonStyle(SecondaryButtonStyle())
+                    Button("Stop Using") { RecipeRunner.folderPath = ""; runner.reload() }.buttonStyle(SecondaryButtonStyle())
+                }
+                if !FileManager.default.fileExists(atPath: folder) {
+                    Text("This folder is missing.").font(DS.small).foregroundStyle(DS.amber)
+                }
+            }
+            HStack {
+                Text("Your ComfyUI machine can serve recipes as a recipe book.").font(DS.small).foregroundStyle(DS.text2)
+                Spacer()
+                Button("Set Up a Recipe Book…") { model.showRecipeBookGuide = true }.buttonStyle(SecondaryButtonStyle())
+            }
+            Text("\(runner.catalog.loraFamilies.count) LoRAs catalogued" + (runner.serverLoraFamilies == nil ? "" : " by the server") + " · \(runner.chains.all.count) chains")
+                .font(DS.small).foregroundStyle(DS.text2)
+            ForEach(runner.catalog.problems, id: \.self) { Text($0).font(DS.small).foregroundStyle(DS.amber) }
+        }
+        .onAppear { runner.loadIfNeeded() }
     }
 }
 

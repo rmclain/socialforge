@@ -15,6 +15,10 @@ struct MediaLibraryView: View {
     @State private var newCollection = ""
     @State private var showCollectionPrompt = false
     @State private var showHealthSheet = false
+    /// In Select mode a plain click adds or removes an item instead of replacing the selection.
+    @State private var selecting = false
+    @State private var tagText = ""
+    @State private var showTagPrompt = false
 
     enum Filter: String, CaseIterable { case all = "All", favorites = "Favorites", images = "Images", videos = "Videos", audio = "Audio", variants = "Branded", missing = "Missing" }
     enum Sort: String, CaseIterable { case filename = "Filename", newest = "Newest", size = "Size" }
@@ -67,13 +71,20 @@ struct MediaLibraryView: View {
                     .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
                     Text("· " + selectionText(shown)).font(DS.body).foregroundStyle(DS.text2)
                     Spacer()
+                    Button(selecting ? "Done" : "Select") {
+                        selecting.toggle()
+                        if !selecting { model.mediaSelection = [] }
+                    }
+                    .buttonStyle(SecondaryButtonStyle())
+                    .help(selecting ? "Leave Select mode and clear the selection" : "Click items to pick several at once (or Command-click, Shift-click)")
+                    .disabled(shown.isEmpty && !selecting)
                     PillPicker(options: Filter.allCases, selection: $filter) { $0.rawValue }
                     Menu {
                         ForEach(Sort.allCases, id: \.self) { s in Button(s.rawValue) { sort = s } }
                     } label: { Text("Sort: \(sort.rawValue)").font(DS.body).foregroundStyle(DS.text2) }
                     .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
                 }
-                if !model.mediaSelection.isEmpty { bulkBar(shown) }
+                if !model.mediaSelection.isEmpty || selecting { bulkBar(shown) }
             }
             .padding([.horizontal, .top], Space.xxl)
             .padding(.bottom, Space.lg)
@@ -87,7 +98,9 @@ struct MediaLibraryView: View {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: Space.lg)], spacing: Space.lg) {
                         ForEach(shown) { a in
-                            MediaTile(asset: a, selected: model.mediaSelection.contains(a.uuid))
+                            MediaTile(asset: a, selected: model.mediaSelection.contains(a.uuid), selecting: selecting) {
+                                toggle(a)
+                            }
                                 .onTapGesture { click(a, in: shown) }
                                 .contextMenu { menu(for: a) }
                                 .draggable(a.storedURL)
@@ -113,6 +126,14 @@ struct MediaLibraryView: View {
             Button("Add") { setCollection(newCollection) }
             Button("Cancel", role: .cancel) {}
         }
+        .alert("Add tags", isPresented: $showTagPrompt) {
+            TextField("Tags (comma separated)", text: $tagText)
+            Button("Add") { addTags(tagText) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Adds these tags to \(model.mediaSelection.count) item\(model.mediaSelection.count == 1 ? "" : "s").")
+        }
+        .background { keyboardShortcuts(shown) }
         .sheet(isPresented: $showHealthSheet) {
             LibraryHealthSheet(assets: mine)
         }
@@ -158,8 +179,11 @@ struct MediaLibraryView: View {
     private func bulkBar(_ shown: [MediaAsset]) -> some View {
         let targets = model.assets(model.mediaSelection)
         let templates = allTemplates.filter { $0.workspaceID == model.workspaceID }
+        let none = targets.isEmpty
         return HStack(spacing: Space.sm) {
-            Text("\(targets.count) selected").font(DS.bodyMedium)
+            Text(none ? "Click items to select them" : "\(targets.count) selected").font(DS.bodyMedium)
+                .foregroundStyle(none ? DS.text2 : DS.text)
+            Group {
             Menu("Make Variant") {
                 ForEach(ExportPreset.builtIn) { preset in
                     Button("\(preset.name) · \(preset.width) × \(preset.height)") { Task { _ = await model.makeVariants(targets, preset: preset) } }
@@ -182,6 +206,16 @@ struct MediaLibraryView: View {
                     .disabled(targets.allSatisfy { $0.collection.isEmpty })
             }
             .fixedSize()
+            Menu("More") {
+                let allFavorite = !targets.isEmpty && targets.allSatisfy(\.isFavorite)
+                Button(allFavorite ? "Remove from Favorites" : "Add to Favorites") { setFavorite(!allFavorite, targets) }
+                Button("Add Tags…") { tagText = ""; showTagPrompt = true }
+                Button("Remove All Tags") { clearTags(targets) }
+                    .disabled(targets.allSatisfy { $0.tags.isEmpty })
+                Divider()
+                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting(targets.map(\.storedURL)) }
+            }
+            .fixedSize()
             Button("Delete…", role: .destructive) { model.mediaPendingDelete = targets.map(\.uuid) }
                 .help("Delete the selected media and move their files to the Trash (Command-Delete)")
             Button("Use in Bulk Publisher") {
@@ -189,11 +223,69 @@ struct MediaLibraryView: View {
                 model.page = .bulk
             }
             .buttonStyle(SecondaryButtonStyle())
+            }
+            .disabled(none)
             Spacer()
             Button("Select All") { model.mediaSelection = Set(shown.map(\.uuid)) }.buttonStyle(.plain).foregroundStyle(DS.text2)
+                .help("Select every item shown (Command-A)")
             Button("Clear") { model.mediaSelection = [] }.buttonStyle(.plain).foregroundStyle(DS.text2)
+                .help("Clear the selection (Escape)")
+                .disabled(none)
         }
         .card(padding: Space.sm)
+    }
+
+    // MARK: Bulk edits
+
+    private func setFavorite(_ on: Bool, _ targets: [MediaAsset]) {
+        for t in targets { t.isFavorite = on }
+        try? model.context.save()
+    }
+
+    private func addTags(_ text: String) {
+        let new = text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard !new.isEmpty else { return }
+        for t in model.assets(model.mediaSelection) {
+            t.tags += new.filter { tag in !t.tags.contains { $0.caseInsensitiveCompare(tag) == .orderedSame } }
+        }
+        try? model.context.save()
+    }
+
+    private func clearTags(_ targets: [MediaAsset]) {
+        for t in targets { t.tags = [] }
+        try? model.context.save()
+    }
+
+    /// Command-A selects everything shown and Escape clears, unless a text field is being edited.
+    private func keyboardShortcuts(_ shown: [MediaAsset]) -> some View {
+        ZStack {
+            Button("Select All Media") {
+                if let text = NSApp.keyWindow?.firstResponder as? NSText {
+                    text.selectAll(nil)
+                } else {
+                    model.mediaSelection = Set(shown.map(\.uuid))
+                }
+            }
+            .keyboardShortcut("a", modifiers: .command)
+            Button("Clear Media Selection") {
+                if NSApp.keyWindow?.firstResponder is NSText {
+                    NSApp.sendAction(#selector(NSResponder.cancelOperation(_:)), to: nil, from: nil)
+                } else if !model.mediaSelection.isEmpty {
+                    model.mediaSelection = []
+                } else {
+                    selecting = false
+                }
+            }
+            .keyboardShortcut(.escape, modifiers: [])
+        }
+        .opacity(0)
+        .frame(width: 0, height: 0)
+        .accessibilityHidden(true)
+    }
+
+    private func toggle(_ a: MediaAsset) {
+        if model.mediaSelection.contains(a.uuid) { model.mediaSelection.remove(a.uuid) } else { model.mediaSelection.insert(a.uuid) }
+        lastClicked = a.uuid
     }
 
     private func setCollection(_ name: String, for targets: [MediaAsset]? = nil) {
@@ -240,11 +332,12 @@ struct MediaLibraryView: View {
         return n == 0 ? "\(shown.count) items" : "\(n) of \(shown.count) selected"
     }
 
-    /// Click selects one; Command-click toggles; Shift-click extends.
+    /// Click selects one (in Select mode it toggles); Command-click toggles; Shift-click extends.
     private func click(_ a: MediaAsset, in shown: [MediaAsset]) {
         let flags = NSEvent.modifierFlags
-        if flags.contains(.command) {
-            if model.mediaSelection.contains(a.uuid) { model.mediaSelection.remove(a.uuid) } else { model.mediaSelection.insert(a.uuid) }
+        if flags.contains(.command) || (selecting && !flags.contains(.shift)) {
+            toggle(a)
+            return
         } else if flags.contains(.shift), let last = lastClicked,
                   let i = shown.firstIndex(where: { $0.uuid == last }), let j = shown.firstIndex(where: { $0.uuid == a.uuid }) {
             model.mediaSelection.formUnion(shown[min(i, j)...max(i, j)].map(\.uuid))
@@ -301,6 +394,10 @@ struct MediaLibraryView: View {
 struct MediaTile: View {
     let asset: MediaAsset
     let selected: Bool
+    var selecting = false
+    /// Clicking the check circle adds or removes this item without touching the rest of the selection.
+    var onToggle: (() -> Void)?
+    @State private var hovering = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.sm) {
@@ -315,6 +412,11 @@ struct MediaTile: View {
                         if selected { Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(DS.onAccent) }
                     }
                     .padding(Space.sm)
+                    .contentShape(Rectangle())
+                    .opacity(selected || selecting || hovering ? 1 : 0.55)
+                    .onTapGesture { onToggle?() }
+                    .help(selected ? "Deselect" : "Add to selection")
+                    .accessibilityAddTraits(.isButton)
                 }
                 .overlay(alignment: .topLeading) {
                     HStack(spacing: 4) {
@@ -336,6 +438,7 @@ struct MediaTile: View {
             Text(asset.filename).font(DS.mono).foregroundStyle(DS.text2).lineLimit(1).truncationMode(.middle)
         }
         .contentShape(Rectangle())
+        .onHover { hovering = $0 }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(asset.filename)
         .accessibilityAddTraits(selected ? .isSelected : [])

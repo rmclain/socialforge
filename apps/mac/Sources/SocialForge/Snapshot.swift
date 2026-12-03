@@ -1,5 +1,6 @@
 import AppKit
 import IOKit.pwr_mgt
+import SwiftData
 import SwiftUI
 import SocialForgeKit
 
@@ -48,10 +49,61 @@ enum Snapshot {
                     if page == .ai, let m = env["APP_AI_MODE"], let mode = AIStudioModel.Mode.allCases.first(where: { $0.rawValue.lowercased() == m }) {
                         ComfyWorkflowIO.addStarters(model: model)
                         model.aiStudio.mode = mode
+                        // APP_RECIPE=music-cover picks that recipe in Recipes mode.
+                        if let r = env["APP_RECIPE"] { model.aiStudio.recipes.loadIfNeeded(); model.aiStudio.recipes.select(r) }
+                        // APP_AI_MODE=chains APP_CHAIN_STARTER=1 shows the starter chain built from the loaded recipes.
+                        // APP_CHAIN_STARTER=post: a short chain, image then Create Post.
+                        if mode == .chains, env["APP_CHAIN_STARTER"] == "post" {
+                            let runner = model.aiStudio.recipes
+                            runner.loadIfNeeded()
+                            var c = RecipeChain(name: "Image to Post", prompt: "a ceramic mug on a sunlit oak table")
+                            c.append(.recipe, recipe: RecipeChain.starter(catalog: runner.catalog).steps.first.flatMap { runner.catalog.recipe($0.recipe) })
+                            c.append(.wait)
+                            c.steps[1].note = "the mug's handle and the light look right"
+                            c.append(.createPost)
+                            c.steps[2].post?.platforms = ["instagram", "pinterest"]
+                            runner.chains.save(c)
+                            model.aiStudio.chains.selectedID = c.id
+                        }
+                        if mode == .chains, env["APP_CHAIN_STARTER"] == "1" {
+                            let runner = model.aiStudio.recipes
+                            runner.loadIfNeeded()
+                            var c = RecipeChain.starter(catalog: runner.catalog)
+                            c.prompt = "a lighthouse at dusk, slow push in"
+                            c.append(.createPost)
+                            c.steps[c.steps.count - 1].post?.platforms = ["tiktok", "youtube"]
+                            runner.chains.save(c)
+                            model.aiStudio.chains.selectedID = c.id
+                        }
                     }
                     try? await Task.sleep(for: .seconds(page == .studio ? 1.6 : 1.0))
                     capture(to: "\(dir)/\(page.rawValue)-\(mode).png")
                 }
+            }
+            // "preview": the large result preview over AI Studio, on the newest image in the library.
+            if only?.contains("preview") == true,
+               let a = ((try? model.context.fetch(FetchDescriptor<MediaAsset>(sortBy: [SortDescriptor(\.importedAt, order: .reverse)]))) ?? []).first(where: { $0.kind == "image" }) {
+                model.page = .ai
+                model.aiStudio.resultIDs = [a.uuid]
+                model.aiStudio.selectedResult = a.uuid
+                model.aiStudio.previewResult = a.uuid
+                for mode in ["light", "dark"] {
+                    NSApp.appearance = NSAppearance(named: mode == "light" ? .aqua : .darkAqua)
+                    try? await Task.sleep(for: .seconds(1.4))
+                    capture(to: "\(dir)/preview-sheet-\(mode).png", window: NSApp.windows.first { $0.isSheet && $0.isVisible })
+                }
+                model.aiStudio.previewResult = nil
+            }
+            // "recipebook": Help › ComfyUI Recipe Book Setup.
+            if only?.contains("recipebook") == true {
+                model.page = .ai
+                model.showRecipeBookGuide = true
+                for mode in ["light", "dark"] {
+                    NSApp.appearance = NSAppearance(named: mode == "light" ? .aqua : .darkAqua)
+                    try? await Task.sleep(for: .seconds(1.2))
+                    capture(to: "\(dir)/recipebook-sheet-\(mode).png", window: NSApp.windows.first { $0.isSheet && $0.isVisible })
+                }
+                model.showRecipeBookGuide = false
             }
             // "welcome": the first-launch brand sheet over the shell.
             if only?.contains("welcome") == true {

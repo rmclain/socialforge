@@ -175,12 +175,7 @@ public struct ComfyWorkflow: Codable, Sendable, Equatable {
     }
 
     /// What the workflow makes, from its output nodes.
-    public var outputKind: ComfyOutputKind {
-        let classes = Set(graph.values.compactMap { $0.objectValue?["class_type"]?.stringValue })
-        if !classes.isDisjoint(with: Self.videoOutputs) { return .video }
-        if classes.contains(where: { $0.hasPrefix("SaveAudio") || $0 == "PreviewAudio" }) { return .audio }
-        return .image
-    }
+    public var outputKind: ComfyOutputKind { Self.outputKind(of: graph) }
 
     /// The video's frame rate, from the workflow (24 when it sets none).
     public var frameRate: Double {
@@ -365,6 +360,7 @@ public enum ComfyOutputKind: String, Sendable { case image, video, audio
 public struct ComfyOutputFile: Sendable, Equatable {
     public var filename: String
     public var data: Data
+    public init(filename: String, data: Data) { self.filename = filename; self.data = data }
 }
 
 public struct ComfyOutputImage: Codable, Sendable, Equatable {
@@ -514,35 +510,92 @@ public struct ComfyUIClient: Sendable {
     /// Validates a workflow against the server's installed nodes and models (`GET /object_info`).
     /// Never installs nodes or downloads models automatically; reports what is missing clearly.
     public func validateWorkflow(_ workflow: ComfyWorkflow) async throws -> ComfyWorkflowValidation {
-        let (data, _) = try await send(request("object_info", timeout: 20))
+        var v = try await validateGraph(workflow.graph)
+        if !workflow.unmappedRequired.isEmpty {
+            v.warnings.insert("Missing mapped inputs: \(workflow.unmappedRequired.joined(separator: ", "))", at: 0)
+        }
+        return v
+    }
+
+    /// Checks every node type and every chosen file (models, LoRAs, and other list choices) against `/object_info`.
+    public func validateGraph(_ graph: [String: JSONValue]) async throws -> ComfyWorkflowValidation {
+        Self.validate(graph, catalog: try await objectInfo())
+    }
+
+    /// Every installed node and its inputs (`GET /object_info`, several MB): fetch once to check many graphs.
+    public func objectInfo() async throws -> [String: JSONValue] {
+        let (data, _) = try await send(request("object_info", timeout: 60))
         guard let catalog = (try? JSONDecoder().decode(JSONValue.self, from: data))?.objectValue else {
             throw ClientError.badResponse("object_info was not a JSON object")
         }
+        return catalog
+    }
+
+    /// The check behind `validateGraph`, on an `/object_info` answer already fetched.
+    public static func validate(_ graph: [String: JSONValue], catalog: [String: JSONValue]) -> ComfyWorkflowValidation {
         var missingNodes: [String] = []
         var missingModels: [String] = []
-        var warnings: [String] = []
-        if !workflow.unmappedRequired.isEmpty {
-            warnings.append("Missing mapped inputs: \(workflow.unmappedRequired.joined(separator: ", "))")
-        }
-        let modelKeys = ["ckpt_name", "unet_name", "clip_name", "vae_name", "lora_name", "control_net_name", "model_name"]
-        for id in ComfyWorkflow.sortedIDs(workflow.graph.keys) {
-            guard let cls = ComfyWorkflow.classType(workflow.graph, id) else { continue }
+        for id in ComfyWorkflow.sortedIDs(graph.keys) {
+            guard let cls = ComfyWorkflow.classType(graph, id) else { continue }
             guard let info = catalog[cls]?.objectValue else {
                 if !missingNodes.contains(cls) { missingNodes.append(cls) }
                 continue
             }
-            let required = info["input"]?.objectValue?["required"]?.objectValue ?? [:]
-            let ins = ComfyWorkflow.inputs(workflow.graph, id)
-            for key in modelKeys {
-                guard let wanted = ins[key]?.stringValue, !wanted.isEmpty,
-                      let allowed = required[key]?.arrayValue?.first?.arrayValue?.compactMap(\.stringValue) else { continue }
-                if !allowed.contains(wanted) {
-                    let entry = "\(cls).\(key): \(wanted)"
-                    if !missingModels.contains(entry) { missingModels.append(entry) }
-                }
+            // Uploaded files are not in the list until they are uploaded.
+            if cls == "LoadImage" || cls == "LoadAudio" { continue }
+            let values = ComfyWorkflow.inputs(graph, id)
+            for problem in checkChoices(info["input"]?.objectValue ?? [:], values: values, prefix: "") {
+                let entry = "\(cls).\(problem)"
+                if !missingModels.contains(entry) { missingModels.append(entry) }
             }
         }
-        return ComfyWorkflowValidation(missingNodes: missingNodes, missingModels: missingModels, warnings: warnings)
+        return ComfyWorkflowValidation(missingNodes: missingNodes, missingModels: missingModels)
+    }
+
+    /// Every list choice in `values` that the node's spec does not offer, as "key: value".
+    /// Follows ComfyUI's V3 dynamic inputs: a dynamic combo ("format": "auto") brings its own nested
+    /// inputs, written with dotted keys ("format.codec"); autogrow inputs ("values.a") hold links.
+    static func checkChoices(_ input: [String: JSONValue], values: [String: JSONValue], prefix: String) -> [String] {
+        let specs = (input["required"]?.objectValue ?? [:]).merging(input["optional"]?.objectValue ?? [:]) { a, _ in a }
+        var problems: [String] = []
+        for key in specs.keys.sorted() {
+            guard let spec = specs[key]?.arrayValue, let first = spec.first else { continue }
+            let full = prefix + key
+            guard let wanted = values[full]?.stringValue else { continue }
+            let meta = spec.dropFirst().first?.objectValue
+            if first.stringValue == "COMFY_DYNAMICCOMBO_V3" {
+                let options = meta?["options"]?.arrayValue?.compactMap(\.objectValue) ?? []
+                guard let chosen = options.first(where: { $0["key"]?.stringValue == wanted }) else {
+                    problems.append("\(full): \(wanted)")
+                    continue
+                }
+                problems += checkChoices(chosen["inputs"]?.objectValue ?? [:], values: values, prefix: full + ".")
+                continue
+            }
+            // Old form: [[choices], {...}]. New form: ["COMBO", {"options": [choices]}].
+            let options = first.arrayValue ?? (first.stringValue == "COMBO" ? meta?["options"]?.arrayValue : nil)
+            guard let options else { continue }
+            if !options.compactMap(\.stringValue).contains(wanted) { problems.append("\(full): \(wanted)") }
+        }
+        return problems
+    }
+
+    /// LoRA files installed on the server (`GET /models/loras`).
+    public func loras() async throws -> [String] {
+        let (data, _) = try await send(request("models/loras"))
+        guard let list = (try? JSONDecoder().decode(JSONValue.self, from: data))?.arrayValue else { throw ClientError.badResponse("no LoRA list") }
+        return list.compactMap(\.stringValue)
+    }
+
+    /// Each installed LoRA's model family, worked out on the ComfyUI machine from the files' headers
+    /// (`GET /recipes/lora_families`, from comfy-recipes' lora_families extension).
+    /// Keys are the names `/models/loras` gives. Nil when the server does not have the extension.
+    public func loraFamilies() async throws -> [String: String]? {
+        let data: Data
+        do { (data, _) = try await send(request("recipes/lora_families", timeout: 30)) } catch ClientError.http(404, _) { return nil }
+        guard let obj = (try? JSONDecoder().decode(JSONValue.self, from: data))?.objectValue,
+              let families = obj["families"]?.objectValue else { throw ClientError.badResponse("no LoRA families") }
+        return families.compactMapValues(\.stringValue)
     }
 
     /// Inspects both `/queue` and `/history/{promptID}` to recover a job's status across restarts.
@@ -582,11 +635,17 @@ public struct ComfyUIClient: Sendable {
         _ = try await send(request("interrupt", method: "POST"))
     }
 
-    /// Uploads an input image and returns the name to put in a LoadImage node.
-    public func uploadImage(_ data: Data, filename: String) async throws -> String {
+    /// Uploads an input file (images, and audio for LoadAudio) and returns the name to put in the loader node.
+    /// With a subfolder, files land in ComfyUI's input/<subfolder>, apart from the server owner's own uploads.
+    public func uploadImage(_ data: Data, filename: String, subfolder: String? = nil) async throws -> String {
         let boundary = "SocialForge-\(UUID().uuidString)"
         let safeName = filename.replacingOccurrences(of: "\"", with: "").replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
         var body = Data()
+        if let subfolder {
+            for (field, value) in [("subfolder", subfolder), ("type", "input")] {
+                body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(field)\"\r\n\r\n\(value)\r\n".utf8))
+            }
+        }
         body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"image\"; filename=\"\(safeName)\"\r\nContent-Type: application/octet-stream\r\n\r\n".utf8))
         body.append(data)
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))

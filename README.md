@@ -11,6 +11,7 @@ no server.
 - **services/api/**: an *optional* publishing service (Node, Fastify, PostgreSQL, pg-boss) for posting while the Mac sleeps
 - **site/**: the GitHub Page (https://rmclain.github.io/socialforge/)
 - **comfyui/workflows/**: starter ComfyUI workflows (image, image with text, vertical and square video, music) for AI Studio
+- **comfyui/server/**: a ComfyUI extension that serves your recipes and chains at `/recipes/index`. SocialForge ships no recipes; it loads them from that URL (or any static index), so your recipes and LoRA list stay on your machine
 - **docs/**: brief, stories, architecture, capability matrix, roadmap, test report
 
 What works today, in the warm dark and light macOS design language:
@@ -21,7 +22,7 @@ What works today, in the warm dark and light macOS design language:
 - **Media Library** for photos, video clips, and music (MP3, M4A, WAV, AIFF, FLAC), with collections, tags, variants, bounded disk+memory thumbnail cache for large libraries, missing-file badges, and Library Health & Relink
 - **Creative Studio** with layers, real-font Core Text rendering (Instrument Serif bundled), smart resize across platform sizes, safe-zone overlay, on-device Vision/Core Image transforms, and video/audio timeline with MP4 export (H.264, AAC, 30 fps)
 - **Editable Brand Templates & Brand Kits** with primary brand kit selection, logo, palette, fonts, voice, CTAs, hashtags, `.sfbrand` import/export
-- **AI Studio**: Image, Video, and Music modes on your ComfyUI (with pre-submit workflow node/model validation, Flux/LoadImage support, job-scoped cancellation, and restart-recovery job tracking), plus BYOK cloud/local AI providers with live model discovery and a ⌘J typed command assistant
+- **AI Studio**: Image, Video, and Music modes on your ComfyUI, Recipes loaded from a URL, and Chains that run recipes in sequence (text → image → video → last frame → video → join) (with pre-submit workflow node/model validation, Flux/LoadImage support, job-scoped cancellation, and restart-recovery job tracking), plus BYOK cloud/local AI providers with live model discovery and a ⌘J typed command assistant
 - **Automations** (workspace-isolated folder, tag, weekly, manual → resize, template, AI copy, queue for review; blocks managed storage recursion; never auto-publishes), **Campaigns** with per-platform UTM links, **Analytics** from real data with sanitized CSV export
 - **Inbound & Outbound MCP**: hardened `SocialForge --mcp` stdio server (17 tools including campaigns, templates, platforms, account capabilities, validation, schedule availability; crash-safe idempotency; symlink/FIFO protection; quarantine for corrupt files; never approves or publishes) plus a controlled Outbound MCP client for user-configured creative servers (stdio/HTTP, tool allow-lists, workspace path restrictions, untrusted output handling)
 

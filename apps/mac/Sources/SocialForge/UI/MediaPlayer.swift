@@ -9,12 +9,17 @@ import SwiftUI
 /// music result was selected. The player pauses when the view goes away.
 struct MediaPlayer: NSViewRepresentable {
     let url: URL
+    /// Starts playing as soon as it appears (the large preview).
+    var autoplay = false
+    /// Larger floating controls, for the large preview.
+    var floatingControls = false
 
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
-        view.controlsStyle = .inline
-        view.showsFullScreenToggleButton = false
+        view.controlsStyle = floatingControls ? .floating : .inline
+        view.showsFullScreenToggleButton = floatingControls
         view.player = AVPlayer(url: url)
+        if autoplay { view.player?.play() }
         return view
     }
 
@@ -23,6 +28,7 @@ struct MediaPlayer: NSViewRepresentable {
         if current != url {
             view.player?.pause()
             view.player = AVPlayer(url: url)
+            if autoplay { view.player?.play() }
         }
     }
 

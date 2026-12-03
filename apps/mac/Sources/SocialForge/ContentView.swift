@@ -40,6 +40,7 @@ struct ContentView: View {
         .animation(.snappy(duration: 0.2), value: model.showInspector)
         .animation(.snappy(duration: 0.2), value: model.showSidebar)
         .sheet(isPresented: $model.showNewWorkspace) { NewWorkspaceSheet() }
+        .sheet(isPresented: $model.showRecipeBookGuide) { RecipeBookGuideSheet() }
         .sheet(isPresented: $model.showWelcome) { WelcomeSheet() }
         .sheet(isPresented: $model.showCommandPanel) { CommandPanel() }
         .sheet(isPresented: Binding(get: { AppUpdater.shared.showSheet }, set: { AppUpdater.shared.showSheet = $0 })) {

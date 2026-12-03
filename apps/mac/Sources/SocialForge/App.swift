@@ -85,6 +85,17 @@ struct AppCommands: Commands {
             Button("Import Media…") { model.page = .media; ImportPanel.run(model: model) }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
             Button("Save Sample CSV…") { SampleCSVPanel.run() }
+            Button("Run ComfyUI Recipe…") { model.aiStudio.recipes.loadIfNeeded(); model.aiStudio.mode = .recipes; model.page = .ai }
+                .keyboardShortcut("r", modifiers: [.command, .option])
+            Button("Run Recipe Chain…") { model.aiStudio.recipes.loadIfNeeded(); model.aiStudio.mode = .chains; model.page = .ai }
+                .keyboardShortcut("k", modifiers: [.command, .option])
+            Button("Continue Chain") { model.aiStudio.chains.continueRun() }
+                .keyboardShortcut(.return, modifiers: [.command, .option])
+                .disabled(model.aiStudio.chains.waitingStep == nil)
+            Button("Rerun Last Chain Step") { model.aiStudio.chains.rerunLastStep() }
+                .keyboardShortcut(.return, modifiers: [.command, .option, .shift])
+                .disabled(model.aiStudio.chains.waitingStep == nil)
+            Button("Choose Recipes Folder…") { RecipeFolderPanel.run(model: model) }
             Divider()
             Button("Import Brand Kit…") {
                 if let kit = BrandKitIO.importKit(model: model) {
@@ -120,6 +131,11 @@ struct AppCommands: Commands {
         CommandGroup(after: .pasteboard) {
             // The plain Delete key works too while the Studio is open (StudioDeleteKey).
             if model.page == .ai {
+                Button("Clear AI History…") { model.aiStudio.confirmClearHistory = true }
+                    .keyboardShortcut(.delete, modifiers: [.command, .option, .shift])
+                Button("Preview Result") { model.aiStudio.previewResult = model.aiStudio.selectedResult }
+                    .keyboardShortcut("y", modifiers: .command)
+                    .disabled(model.aiStudio.selectedResult == nil)
                 Button("Delete Result") {
                     if let id = model.aiStudio.selectedResult, let a = model.asset(id) { model.aiStudio.deleteResult(a, model: model) }
                 }
@@ -134,6 +150,12 @@ struct AppCommands: Commands {
                     .keyboardShortcut(.delete, modifiers: .command)
                     .disabled(model.page != .studio || !model.studio.canDeleteSelection)
             }
+        }
+        CommandGroup(after: .help) {
+            Button("ComfyUI Recipe Book Setup…") { model.showRecipeBookGuide = true }
+                .keyboardShortcut("b", modifiers: [.command, .option])
+            Button("Save Recipe Book Guide as Markdown…") { RecipeBookHelp.save(model: model) }
+                .keyboardShortcut("b", modifiers: [.command, .option, .shift])
         }
         CommandMenu("Go") {
             ForEach(Array(AppPage.allCases.enumerated()), id: \.element) { i, page in
