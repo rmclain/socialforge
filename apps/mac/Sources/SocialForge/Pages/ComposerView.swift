@@ -172,6 +172,7 @@ final class ComposerModel {
             out += PostValidator.validateVideo(platform: v.platform, seconds: asset.duration, width: asset.width, height: asset.height,
                                                bytes: asset.bytes, format: asset.format)
         }
+        if asset?.format == "psd" { out.append(ValidationIssue(.error, "media", "A layered PSD can't be posted. Open it in Creative Studio or make a variant (JPEG or PNG) first.")) }
         if asset?.kind == "audio" { out.append(ValidationIssue(.error, "media", "Audio can't be posted on its own. Add it to a video in Creative Studio.")) }
         if when < .now { out.append(ValidationIssue(.warning, "schedule", "Scheduled time is in the past.")) }
         return out

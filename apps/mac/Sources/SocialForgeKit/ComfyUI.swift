@@ -489,9 +489,13 @@ public struct ComfyUIClient: Sendable {
         let outputs = entry["outputs"]?.objectValue ?? [:]
         var images: [ComfyOutputImage] = []
         for node in ComfyWorkflow.sortedIDs(outputs.keys) {
-            // Images under "images"; core SaveVideo and SaveAudio too; VHS uses "gifs".
+            // Images under "images"; core SaveVideo and SaveAudio too; VHS uses "gifs"; other files
+            // (a layered .psd from SaveLayeredPSD) under "files". A node that returns files shows a
+            // flattened PNG of them in "images": that is only a thumbnail, so it is left out.
             let node = outputs[node]?.objectValue ?? [:]
-            for item in ["images", "gifs", "videos", "audio"].flatMap({ node[$0]?.arrayValue ?? [] }) {
+            let files = node["files"]?.arrayValue ?? []
+            let keys = files.isEmpty ? ["images", "gifs", "videos", "audio"] : ["gifs", "videos", "audio", "files"]
+            for item in keys.flatMap({ node[$0]?.arrayValue ?? [] }) {
                 guard let o = item.objectValue, let name = o["filename"]?.stringValue else { continue }
                 images.append(ComfyOutputImage(filename: name, subfolder: o["subfolder"]?.stringValue ?? "", type: o["type"]?.stringValue ?? "output"))
             }

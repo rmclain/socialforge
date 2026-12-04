@@ -149,6 +149,27 @@ struct ComfyClientTests {
         #expect(String(decoding: view, as: UTF8.self) == "filename=b%20c.png&subfolder=s&type=temp")
     }
 
+    /// scene-to-psd: the layered .psd is in "files"; the node's PNG in "images" is only its thumbnail.
+    @Test func historyCollectsFilesAndSkipsTheirThumbnail() async throws {
+        let stub = HTTPStub.make { req, _ in
+            switch req.url?.path {
+            case "/history/psd": (200, json(#"{"psd":{"outputs":{"psd":{"images":[{"filename":"thumb.png","subfolder":"","type":"temp"}],"files":[{"filename":"scene_00001_.psd","subfolder":"layers","type":"output"}]},"report":{"text":["3 objects"]},"9":{"images":[{"filename":"other.png","subfolder":"","type":"output"}]}},"status":{"status_str":"success"}}}"#))
+            case "/view": (200, Data("8BPS".utf8))
+            default: (404, Data())
+            }
+        }
+        let c = ComfyUIClient(baseURL: stub.base, token: nil, session: stub.session)
+        let out = try #require(try await c.outputs(promptID: "psd"))
+        #expect(out == [ComfyOutputImage(filename: "other.png", subfolder: "", type: "output"),
+                        ComfyOutputImage(filename: "scene_00001_.psd", subfolder: "layers", type: "output")])
+        #expect(try await c.image(out[1]) == Data("8BPS".utf8))  // the bytes as served, never decoded
+    }
+
+    @Test func psdImportsAsAnImage() {
+        #expect(MediaFormats.kind(of: URL(fileURLWithPath: "/a/scene.psd")) == .image)
+        #expect(MediaFormats.mimeType(for: URL(fileURLWithPath: "/a/scene.psd")) == "image/vnd.adobe.photoshop")
+    }
+
     @Test func runPollsThenDownloads() async throws {
         let polls = RequestLog()
         let stub = HTTPStub.make { req, _ in

@@ -550,6 +550,7 @@ final class RecipeRunner {
             case .music: "AI music"
             default: "AI backgrounds"
             }
+            if a.format == "psd" { a.collection = "AI layers" }  // a layered scene, like Extract's layers
             a.tags = ["ai", "comfyui", "recipe", recipe.name] + (label.map { [$0] } ?? [])
             if let label { a.title = label }
             a.notes = "ComfyUI · seed \(seed) · \(recipe.name) · \(text)"

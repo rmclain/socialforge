@@ -22,7 +22,9 @@ public struct ScanResult: Sendable {
 
 /// Formats SocialForge imports. Documented in docs/ARCHITECTURE.md.
 public enum MediaFormats {
-    public static let images: [UTType] = [.jpeg, .png, .heic, .heif, .webP, .tiff, .gif, .bmp]
+    /// A layered Photoshop file. Kept byte for byte: ImageIO reads its size and flattened preview, but it is never re-saved.
+    public static let psd = UTType("com.adobe.photoshop-image") ?? UTType(filenameExtension: "psd")!
+    public static let images: [UTType] = [.jpeg, .png, .heic, .heif, .webP, .tiff, .gif, .bmp, psd]
     public static let videos: [UTType] = [.mpeg4Movie, .quickTimeMovie, .appleProtectedMPEG4Video]
     public static let audio: [UTType] = [.mp3, .mpeg4Audio, .wav, .aiff] + [UTType(filenameExtension: "flac"), UTType(filenameExtension: "caf")].compactMap { $0 }
 
@@ -48,6 +50,7 @@ public enum MediaFormats {
         case "gif": "image/gif"
         case "bmp": "image/bmp"
         case "tif", "tiff": "image/tiff"
+        case "psd": "image/vnd.adobe.photoshop"
         case "mp4", "m4v": "video/mp4"
         case "mov": "video/quicktime"
         case "webm": "video/webm"
@@ -145,6 +148,7 @@ public enum ImageProbe {
         if type.conforms(to: .tiff) { return "tiff" }
         if type.conforms(to: .gif) { return "gif" }
         if type.conforms(to: .bmp) { return "bmp" }
+        if type.conforms(to: MediaFormats.psd) { return "psd" }
         return type.preferredFilenameExtension ?? "unknown"
     }
 
